@@ -1720,6 +1720,609 @@ if (isSnowGolemSeason) {
     showSnowGolem();
 }
 
+function chestLidEase(lidAngle) {
+    // Same cubic ease used when ModelChest.rotateAngleX is applied from lidAngle.
+    let openAmount = 1 - lidAngle;
+    openAmount = 1 - openAmount * openAmount * openAmount;
+    return openAmount * Math.PI / 2;
+}
+
+async function showChristmasChest() {
+    const canvas = document.querySelector(".christmas-chest");
+
+    if (!canvas) {
+        return;
+    }
+
+    const gl = canvas.getContext("webgl", {
+        alpha: true,
+        antialias: true,
+        premultipliedAlpha: false,
+        preserveDrawingBuffer: true,
+    });
+
+    if (!gl) {
+        return;
+    }
+
+    try {
+        const response = await fetch("./assets/christmas/chest.glb");
+
+        if (!response.ok) {
+            return;
+        }
+
+        const { json: gltf, binary } = parseGlb(await response.arrayBuffer());
+        const vertexShader = compileShader(gl, gl.VERTEX_SHADER, `
+            attribute vec3 aPosition;
+            attribute vec3 aNormal;
+            attribute vec2 aTexCoord;
+            uniform mat4 uModel;
+            uniform mat4 uViewProjection;
+            varying vec2 vTexCoord;
+            varying vec3 vNormal;
+
+            void main() {
+                vTexCoord = aTexCoord;
+                vNormal = mat3(uModel) * aNormal;
+                gl_Position = uViewProjection * uModel * vec4(aPosition, 1.0);
+            }
+        `);
+        const fragmentShader = compileShader(gl, gl.FRAGMENT_SHADER, `
+            precision mediump float;
+
+            uniform sampler2D uTexture;
+            varying vec2 vTexCoord;
+            varying vec3 vNormal;
+
+            void main() {
+                vec4 color = texture2D(uTexture, vTexCoord);
+
+                if (color.a < 0.05) {
+                    discard;
+                }
+
+                vec3 normal = normalize(vNormal);
+                float shade = 0.8;
+
+                if (normal.y > 0.5) {
+                    shade = 1.0;
+                } else if (normal.y < -0.5) {
+                    shade = 0.5;
+                } else if (abs(normal.x) > abs(normal.z)) {
+                    shade = 0.62;
+                }
+
+                gl_FragColor = vec4(color.rgb * shade, color.a);
+            }
+        `);
+        const program = gl.createProgram();
+        gl.attachShader(program, vertexShader);
+        gl.attachShader(program, fragmentShader);
+        gl.linkProgram(program);
+
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            throw new Error(gl.getProgramInfoLog(program));
+        }
+
+        gl.useProgram(program);
+
+        const locations = {
+            position: gl.getAttribLocation(program, "aPosition"),
+            normal: gl.getAttribLocation(program, "aNormal"),
+            texCoord: gl.getAttribLocation(program, "aTexCoord"),
+            model: gl.getUniformLocation(program, "uModel"),
+            viewProjection: gl.getUniformLocation(program, "uViewProjection"),
+            texture: gl.getUniformLocation(program, "uTexture"),
+        };
+
+        const draws = [];
+        const restPositions = [];
+
+        const createBuffer = (data, target) => {
+            const buffer = gl.createBuffer();
+            gl.bindBuffer(target, buffer);
+            gl.bufferData(target, data, gl.STATIC_DRAW);
+            return buffer;
+        };
+
+        const transformPoint = (matrix, x, y, z) => [
+            matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12],
+            matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13],
+            matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14],
+        ];
+
+        const identity = new Float32Array([
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        ]);
+        const scene = gltf.scenes[gltf.scene || 0];
+        const hingeNodeIndexes = new Set(
+            gltf.nodes
+                .map((node, index) => ({ node, index }))
+                .filter(({ node }) =>
+                    (node.name === "lid" || node.name === "knob") &&
+                    Array.isArray(node.children)
+                )
+                .map(({ index }) => index)
+        );
+
+        const hingeMatrix = (node, openAngle) => {
+            const [tx, ty, tz] = node.translation || [0, 0, 0];
+            const rest = nodeMatrix({
+                rotation: node.rotation,
+                scale: node.scale,
+                matrix: node.matrix,
+            });
+
+            return multiplyMatrices(
+                translationMatrix(tx, ty, tz),
+                multiplyMatrices(rotationX(openAngle), rest)
+            );
+        };
+
+        const visit = (nodeIndex, parentMatrix) => {
+            const node = gltf.nodes[nodeIndex];
+            const matrix = multiplyMatrices(parentMatrix, nodeMatrix(node));
+
+            if (node.mesh !== undefined) {
+                gltf.meshes[node.mesh].primitives.forEach(primitive => {
+                    const position = readAccessor(gltf, binary, primitive.attributes.POSITION);
+                    const normal = readAccessor(gltf, binary, primitive.attributes.NORMAL);
+                    const texCoord = readAccessor(gltf, binary, primitive.attributes.TEXCOORD_0);
+                    const indices = primitive.indices !== undefined
+                        ? readAccessor(gltf, binary, primitive.indices)
+                        : null;
+
+                    for (let index = 0; index < position.values.length; index += 3) {
+                        restPositions.push({
+                            nodeIndex,
+                            point: [
+                                position.values[index],
+                                position.values[index + 1],
+                                position.values[index + 2],
+                            ],
+                        });
+                    }
+
+                    draws.push({
+                        nodeIndex,
+                        matrix,
+                        position: createBuffer(position.values, gl.ARRAY_BUFFER),
+                        normal: createBuffer(normal.values, gl.ARRAY_BUFFER),
+                        texCoord: createBuffer(texCoord.values, gl.ARRAY_BUFFER),
+                        indices: indices ? createBuffer(indices.values, gl.ELEMENT_ARRAY_BUFFER) : null,
+                        indexType: indices ? indices.componentType : null,
+                        count: indices ? indices.values.length : position.values.length / 3,
+                        mode: primitive.mode === undefined ? gl.TRIANGLES : primitive.mode,
+                    });
+                });
+            }
+
+            (node.children || []).forEach(child => visit(child, matrix));
+        };
+
+        scene.nodes.forEach(nodeIndex => visit(nodeIndex, identity));
+
+        const nodeWorldMatrices = new Map();
+
+        const updateChestMatrices = openAngle => {
+            const visitNode = (nodeIndex, parentMatrix) => {
+                const node = gltf.nodes[nodeIndex];
+                const local = hingeNodeIndexes.has(nodeIndex)
+                    ? hingeMatrix(node, openAngle)
+                    : nodeMatrix(node);
+                const matrix = multiplyMatrices(parentMatrix, local);
+                nodeWorldMatrices.set(nodeIndex, matrix);
+                (node.children || []).forEach(child => visitNode(child, matrix));
+            };
+
+            scene.nodes.forEach(nodeIndex => visitNode(nodeIndex, identity));
+            draws.forEach(draw => {
+                draw.matrix = nodeWorldMatrices.get(draw.nodeIndex);
+            });
+        };
+
+        const collectWorldPoints = openAngle => {
+            updateChestMatrices(openAngle);
+            return restPositions.map(entry =>
+                transformPoint(
+                    nodeWorldMatrices.get(entry.nodeIndex),
+                    entry.point[0],
+                    entry.point[1],
+                    entry.point[2]
+                )
+            );
+        };
+
+        // Look down from above at a 45deg corner, with the front latch facing the camera.
+        // The chest model is flipped on X, so +45deg tilt shows the lid from above.
+        // Yaw 135deg puts the latch on the left side of the chest.
+        const tilt = 45 * Math.PI / 180;
+        const turn = 135 * Math.PI / 180;
+        const viewRotation = multiplyMatrices(rotationX(tilt), rotationY(turn));
+        const closedPoints = collectWorldPoints(0);
+        const openPoints = collectWorldPoints(Math.PI / 2);
+        const min = [Infinity, Infinity, Infinity];
+        const max = [-Infinity, -Infinity, -Infinity];
+
+        closedPoints.forEach(point => {
+            for (let axis = 0; axis < 3; axis += 1) {
+                min[axis] = Math.min(min[axis], point[axis]);
+                max[axis] = Math.max(max[axis], point[axis]);
+            }
+        });
+
+        const center = [
+            (min[0] + max[0]) / 2,
+            (min[1] + max[1]) / 2,
+            (min[2] + max[2]) / 2,
+        ];
+        const projectWorldPoint = point => transformPoint(
+            viewRotation,
+            point[0] - center[0],
+            point[1],
+            point[2] - center[2]
+        );
+        let projectedMinX = Infinity;
+        let projectedMaxX = -Infinity;
+        let projectedMinY = Infinity;
+        let projectedMaxY = -Infinity;
+        let frameMinX = Infinity;
+        let frameMaxX = -Infinity;
+
+        closedPoints.forEach(point => {
+            const projected = projectWorldPoint(point);
+            projectedMinX = Math.min(projectedMinX, projected[0]);
+            projectedMaxX = Math.max(projectedMaxX, projected[0]);
+            projectedMinY = Math.min(projectedMinY, projected[1]);
+            projectedMaxY = Math.max(projectedMaxY, projected[1]);
+            frameMinX = Math.min(frameMinX, projected[0]);
+            frameMaxX = Math.max(frameMaxX, projected[0]);
+        });
+
+        openPoints.forEach(point => {
+            const projected = projectWorldPoint(point);
+            projectedMinY = Math.min(projectedMinY, projected[1]);
+            projectedMaxY = Math.max(projectedMaxY, projected[1]);
+            frameMinX = Math.min(frameMinX, projected[0]);
+            frameMaxX = Math.max(frameMaxX, projected[0]);
+        });
+
+        const radius = ((projectedMaxX - projectedMinX) / 2) * 1.04;
+        const projectedHeight = projectedMaxY - projectedMinY;
+        const frameWidth = frameMaxX - frameMinX;
+        const frameCenterX = (frameMinX + frameMaxX) / 2;
+        const padding = radius * 0.08;
+        let baseWidth = 0;
+
+        const fitChestCanvas = () => {
+            canvas.style.width = "";
+            canvas.style.height = "";
+            baseWidth = canvas.clientWidth;
+
+            if (baseWidth <= 0) {
+                return;
+            }
+
+            const pxPerUnit = baseWidth / (radius * 2);
+            canvas.style.width = `${Math.ceil((frameWidth + padding * 2) * pxPerUnit)}px`;
+            canvas.style.height = `${Math.ceil((projectedHeight + padding * 2) * pxPerUnit)}px`;
+        };
+
+        window.addEventListener("resize", fitChestCanvas);
+
+        const imageInfo = gltf.images[gltf.textures[0].source];
+        const imageView = gltf.bufferViews[imageInfo.bufferView];
+        const imageBytes = binary.slice(
+            imageView.byteOffset || 0,
+            (imageView.byteOffset || 0) + imageView.byteLength
+        );
+        const image = await loadImage(imageBytes, imageInfo.mimeType);
+        const texture = gl.createTexture();
+
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+        if (draws.some(draw => draw.indexType === 5125)) {
+            gl.getExtension("OES_element_index_uint");
+        }
+
+        gl.enable(gl.DEPTH_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.clearColor(0, 0, 0, 0);
+        gl.uniform1i(locations.texture, 0);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+
+        canvas.hidden = false;
+        fitChestCanvas();
+
+        const lootLayer = document.createElement("div");
+        lootLayer.className = "christmas-chest-loot";
+        lootLayer.setAttribute("aria-hidden", "true");
+
+        const lootItems = [
+            { src: "./assets/christmas/diamond.png", x: -0.85, y: -1.2, delay: 0 },
+            { src: "./assets/christmas/emerald.png", x: 0.42, y: -1.32, delay: 0.08 },
+            { src: "./assets/christmas/cake.png", x: -1.72, y: -0.42, delay: 0.14 },
+            { src: "./assets/christmas/gold_ingot.png", x: -0.48, y: -0.78, delay: 0.2 },
+            { src: "./assets/christmas/cooked_chicken.png", x: -1.5, y: 0.38, delay: 0.26 },
+        ].map(item => {
+            const image = document.createElement("img");
+            image.src = item.src;
+            image.alt = "";
+            lootLayer.appendChild(image);
+            return { ...item, image };
+        });
+
+        document.body.appendChild(lootLayer);
+
+        const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        const easeOutCubic = t => 1 - (1 - t) ** 3;
+
+        const updateLoot = (openAmount, now) => {
+            const rect = canvas.getBoundingClientRect();
+
+            if (rect.width <= 0 || rect.height <= 0) {
+                return;
+            }
+
+            const size = Math.max(18, Math.min(32, rect.width * 0.24));
+            const originX = rect.left + rect.width * 0.52;
+            const originY = rect.top + rect.height * 0.64;
+            const travel = size;
+            const minY = 52 + size / 2;
+            const maxX = window.innerWidth - 8 - size / 2;
+
+            lootItems.forEach((item, index) => {
+                const delayed = Math.min(1, Math.max(0, (openAmount - item.delay) / (1 - item.delay)));
+                const eased = easeOutCubic(delayed);
+                const bob = !reduceMotion && openAmount >= 0.98 && eased > 0.98
+                    ? Math.sin(now / 280 + index * 0.9) * 2.2
+                    : 0;
+                const x = Math.min(maxX, originX + item.x * travel * eased);
+                const y = Math.max(minY, originY + item.y * travel * eased + bob);
+
+                item.image.style.width = `${size}px`;
+                item.image.style.height = `${size}px`;
+                item.image.style.left = `${x}px`;
+                item.image.style.top = `${y}px`;
+                item.image.style.opacity = String(eased);
+                item.image.style.transform = `translate(-50%, -50%) scale(${0.28 + 0.72 * eased})`;
+            });
+        };
+
+        const tickDuration = 1 / 20;
+        let lidAngle = 0;
+        let prevLidAngle = 0;
+        let numPlayersUsing = 0;
+        let lastFrame = performance.now();
+        let tickAccumulator = 0;
+
+        const pointerHitsChest = (clientX, clientY) => {
+            const rect = canvas.getBoundingClientRect();
+
+            if (
+                canvas.hidden ||
+                rect.width <= 0 ||
+                rect.height <= 0 ||
+                clientX < rect.left ||
+                clientX >= rect.right ||
+                clientY < rect.top ||
+                clientY >= rect.bottom
+            ) {
+                return false;
+            }
+
+            const x = Math.floor((clientX - rect.left) / rect.width * canvas.width);
+            const y = Math.floor((rect.bottom - clientY) / rect.height * canvas.height);
+            const pixel = new Uint8Array(4);
+
+            gl.readPixels(
+                Math.min(Math.max(x, 0), canvas.width - 1),
+                Math.min(Math.max(y, 0), canvas.height - 1),
+                1,
+                1,
+                gl.RGBA,
+                gl.UNSIGNED_BYTE,
+                pixel
+            );
+
+            return pixel[3] > 10;
+        };
+
+        const pointerHitsLoot = (clientX, clientY) => lootItems.some(item => {
+            if (Number(item.image.style.opacity) < 0.45) {
+                return false;
+            }
+
+            const rect = item.image.getBoundingClientRect();
+            return (
+                clientX >= rect.left &&
+                clientX < rect.right &&
+                clientY >= rect.top &&
+                clientY < rect.bottom
+            );
+        });
+
+        const updateChestCursor = (clientX, clientY, inside) => {
+            document.body.classList.toggle(
+                "chest-cursor",
+                inside && (pointerHitsChest(clientX, clientY) || pointerHitsLoot(clientX, clientY))
+            );
+        };
+
+        const toggleChest = () => {
+            // TileEntityChest.openInventory / closeInventory only change who is using it.
+            if (numPlayersUsing > 0) {
+                numPlayersUsing = Math.max(0, numPlayersUsing - 1);
+            } else {
+                numPlayersUsing += 1;
+            }
+
+            canvas.setAttribute(
+                "aria-label",
+                numPlayersUsing > 0 ? "Close Christmas chest" : "Christmas chest"
+            );
+
+            if (reduceMotion) {
+                prevLidAngle = numPlayersUsing > 0 ? 1 : 0;
+                lidAngle = prevLidAngle;
+                requestAnimationFrame(render);
+            }
+        };
+
+        const updateChestTick = () => {
+            // TileEntityChest.update(): lidAngle moves by 0.1 toward open or closed.
+            prevLidAngle = lidAngle;
+
+            if (
+                (numPlayersUsing === 0 && lidAngle > 0) ||
+                (numPlayersUsing > 0 && lidAngle < 1)
+            ) {
+                if (numPlayersUsing > 0) {
+                    lidAngle += 0.1;
+                } else {
+                    lidAngle -= 0.1;
+                }
+
+                if (lidAngle > 1) {
+                    lidAngle = 1;
+                }
+
+                if (lidAngle < 0) {
+                    lidAngle = 0;
+                }
+            }
+        };
+
+        window.addEventListener("pointermove", event => {
+            updateChestCursor(event.clientX, event.clientY, event.pointerType !== "touch");
+        });
+
+        document.addEventListener("pointerleave", () => {
+            document.body.classList.remove("chest-cursor");
+        });
+
+        document.addEventListener("click", event => {
+            if (
+                !pointerHitsChest(event.clientX, event.clientY) &&
+                !pointerHitsLoot(event.clientX, event.clientY)
+            ) {
+                return;
+            }
+
+            event.stopPropagation();
+            toggleChest();
+        });
+
+        canvas.addEventListener("keydown", event => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                toggleChest();
+            }
+        });
+
+        const bindAttribute = (location, buffer, size) => {
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+            gl.enableVertexAttribArray(location);
+            gl.vertexAttribPointer(location, size, gl.FLOAT, false, 0, 0);
+        };
+
+        const render = now => {
+            const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+            const width = Math.max(1, Math.round(canvas.clientWidth * pixelRatio));
+            const height = Math.max(1, Math.round(canvas.clientHeight * pixelRatio));
+
+            if (canvas.width !== width || canvas.height !== height) {
+                canvas.width = width;
+                canvas.height = height;
+            }
+
+            gl.viewport(0, 0, width, height);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+            const pxPerUnit = (baseWidth * pixelRatio) / (radius * 2);
+            const halfWidth = width / (2 * pxPerUnit);
+            const halfHeight = height / (2 * pxPerUnit);
+            const delta = Math.min(Math.max((now - lastFrame) / 1000, 0), 0.1);
+            lastFrame = now;
+
+            if (!reduceMotion) {
+                tickAccumulator += delta;
+
+                let ticks = 0;
+                while (tickAccumulator >= tickDuration && ticks < 5) {
+                    updateChestTick();
+                    tickAccumulator -= tickDuration;
+                    ticks += 1;
+                }
+
+                if (ticks >= 5) {
+                    tickAccumulator = 0;
+                }
+            }
+
+            const partialTick = reduceMotion ? 1 : Math.min(1, tickAccumulator / tickDuration);
+            const interpolatedLid = prevLidAngle + (lidAngle - prevLidAngle) * partialTick;
+            const openAngle = chestLidEase(interpolatedLid);
+
+            updateChestMatrices(openAngle);
+            updateLoot(interpolatedLid, now);
+
+            const projection = orthographic(-halfWidth, halfWidth, -halfHeight, halfHeight, -10, 10);
+            const modelMotion = translationMatrix(-center[0], 0, -center[2]);
+            const view = multiplyMatrices(
+                translationMatrix(-frameCenterX, -halfHeight - projectedMinY + padding, 0),
+                multiplyMatrices(viewRotation, modelMotion)
+            );
+            const viewProjection = multiplyMatrices(projection, view);
+
+            gl.uniformMatrix4fv(locations.viewProjection, false, viewProjection);
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+
+            draws.forEach(draw => {
+                gl.uniformMatrix4fv(locations.model, false, draw.matrix);
+                bindAttribute(locations.position, draw.position, 3);
+                bindAttribute(locations.normal, draw.normal, 3);
+                bindAttribute(locations.texCoord, draw.texCoord, 2);
+
+                if (draw.indices) {
+                    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, draw.indices);
+                    gl.drawElements(draw.mode, draw.count, draw.indexType, 0);
+                } else {
+                    gl.drawArrays(draw.mode, 0, draw.count);
+                }
+            });
+
+            if (!reduceMotion) {
+                requestAnimationFrame(render);
+            }
+        };
+
+        requestAnimationFrame(render);
+
+        if (reduceMotion) {
+            window.addEventListener("resize", () => requestAnimationFrame(render));
+        }
+    } catch (error) {
+        canvas.hidden = true;
+        console.error(error);
+    }
+}
+
+if (month === 11 && day === 25) {
+    showChristmasChest();
+}
+
 document.addEventListener("keydown", event => {
     if (event.key.length !== 1) {
         return;
