@@ -339,3 +339,42 @@ body.shears-cursor,
 body.shears-cursor * {
     cursor: var(--shears-cursor, url("./assets/snow/shears.png") 2 2, auto) !important;
 }
+
+.christmas-chest {
+    --chest-size: min(72px, 18vw);
+    position: fixed;
+    top: calc(48px + 24px);
+    right: 24px;
+    width: calc(var(--chest-size) * 1.45);
+    height: calc(var(--chest-size) * 1.45 * 2.1);
+    pointer-events: none;
+    z-index: 252;
+}
+
+.christmas-chest[hidden] {
+    display: none;
+}
+
+.christmas-chest-loot {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 253;
+}
+
+.christmas-chest-loot img {
+    position: absolute;
+    width: 28px;
+    height: 28px;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    pointer-events: none;
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.25);
+    will-change: transform, opacity, left, top;
+}
+
+body.chest-cursor,
+body.chest-cursor * {
+    cursor: pointer !important;
+}
